@@ -14,6 +14,7 @@ python -m scripts.base_train --depth=4 --max-seq-len=512 --device-batch-size=1 -
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import gc
+import re
 import json
 import time
 import math
@@ -21,7 +22,10 @@ import argparse
 from dataclasses import asdict
 from contextlib import contextmanager
 
-import wandb
+try:
+    import wandb
+except ImportError:
+    wandb = None
 import torch
 import torch.distributed as dist
 
@@ -35,6 +39,55 @@ from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3
 from scripts.base_eval import evaluate_core
 print_banner()
+
+def _str2bool(v):
+    if isinstance(v, bool):
+        return v
+    val = v.strip().lower()
+    if val in ("yes", "true", "t", "y", "1"):
+        return True
+    if val in ("no", "false", "f", "n", "0"):
+        return False
+    raise argparse.ArgumentTypeError(f"Boolean value expected, got {v!r}")
+
+def _parse_steps(value):
+    if value is None:
+        return None
+    stripped = value.strip()
+    if stripped == "":
+        return set()
+    steps = set()
+    for part in stripped.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError(f"Invalid empty entry in step list: {value!r}")
+        try:
+            step_int = int(part)
+        except ValueError as e:
+            raise ValueError(f"Invalid non-integer step {part!r} in {value!r}") from e
+        if step_int < 0:
+            raise ValueError(f"Step values must be non-negative, got {step_int}")
+        steps.add(step_int)
+    return steps
+
+_SAVE_DTYPE_MAP = {
+    None: None,
+    "native": None,
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "float32": torch.float32,
+    "fp32": torch.float32,
+}
+
+def _cast_state_dict(state_dict, target_dtype):
+    if target_dtype is None:
+        return state_dict
+    return {
+        k: v.to(dtype=target_dtype) if torch.is_floating_point(v) else v
+        for k, v in state_dict.items()
+    }
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -52,6 +105,9 @@ parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = de
 parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
 parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
 parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers: L=full, S=half context (e.g. 'SSL')")
+parser.add_argument("--use-value-embeds", type=_str2bool, nargs="?", const=True, default=True, help="enable value embeddings (ResFormer)")
+parser.add_argument("--model-seed", type=int, default=None, help="random seed for model weight initialization")
+parser.add_argument("--data-seed", type=int, default=None, help="random seed for deterministic training shard shuffling")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
 parser.add_argument("--target-flops", type=float, default=-1.0, help="calculate num_iterations to reach target_flops (-1 = disable)")
@@ -75,9 +131,18 @@ parser.add_argument("--core-metric-every", type=int, default=2000, help="evaluat
 parser.add_argument("--core-metric-max-per-task", type=int, default=500, help="examples per task for CORE metric")
 parser.add_argument("--sample-every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
+parser.add_argument("--save-steps", type=str, default=None, help="comma-separated checkpoint steps to save (overrides --save-every when set)")
+parser.add_argument("--save-optimizer-steps", type=str, default=None, help="comma-separated steps at which optimizer shards are permanently retained")
+parser.add_argument("--keep-latest-optimizer", type=_str2bool, nargs="?", const=True, default=True, help="when --save-optimizer-steps is set, also keep latest saved step optimizer shard")
+parser.add_argument("--save-dtype", type=str, default=None, help="optional dtype for saved model weights (native|bfloat16|bf16|float16|fp16|float32|fp32)")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
+save_steps_set = _parse_steps(args.save_steps)
+save_optimizer_steps_set = _parse_steps(args.save_optimizer_steps)
+if args.save_dtype not in _SAVE_DTYPE_MAP:
+    raise ValueError(f"Unsupported --save-dtype: {args.save_dtype!r}")
+save_dtype = _SAVE_DTYPE_MAP[args.save_dtype]
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
@@ -97,6 +162,8 @@ print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
 
 # wandb logging init
 use_dummy_wandb = args.run == "dummy" or not master_process
+if not use_dummy_wandb and wandb is None:
+    raise ImportError("wandb is required when --run is not 'dummy' on rank 0")
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", name=args.run, config=user_config)
 
 # Flash Attention status
@@ -137,6 +204,7 @@ def build_model_meta(depth):
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
+        use_value_embeds=args.use_value_embeds,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -148,7 +216,7 @@ model_config = model.config
 model_config_kwargs = asdict(model_config)
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
 model.to_empty(device=device) # 2) All tensors get storage on target device but with uninitialized (garbage) data
-model.init_weights() # 3) All tensors get initialized
+model.init_weights(model_seed=args.model_seed) # 3) All tensors get initialized
 
 # If we are resuming, overwrite the model parameters with those of the checkpoint
 base_dir = get_base_dir()
@@ -158,6 +226,12 @@ resuming = args.resume_from_step != -1
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
+    model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
+    target_dtypes = {k: v.dtype for k, v in model.state_dict().items()}
+    model_data = {
+        k: v.to(dtype=target_dtypes[k]) if (k in target_dtypes and torch.is_floating_point(v) and v.dtype != target_dtypes[k]) else v
+        for k, v in model_data.items()
+    }
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
 
@@ -327,17 +401,20 @@ if scaler is not None:
 
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
-dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
+last_consumed_dl_state = None if not resuming else meta_data["dataloader_state_dict"]
+train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
+    tokenizer, args.device_batch_size, args.max_seq_len, split="train",
+    device=device, resume_state_dict=last_consumed_dl_state, data_seed=args.data_seed,
+)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
-x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
+x, y, prefetched_dl_state = next(train_loader) # kick off load of the very first batch of data
 
 # -----------------------------------------------------------------------------
 # Calculate the number of iterations we will train for and set up the various schedulers
 
 # num_iterations: either it is given, or from target flops, or from target data:param ratio (in that order)
-assert args.num_iterations > 0 or args.target_param_data_ratio > 0 or args.target_flops > 0
-if args.num_iterations > 0:
+assert args.num_iterations >= 0 or args.target_param_data_ratio > 0 or args.target_flops > 0
+if args.num_iterations >= 0:
     # Override num_iterations to a specific value if given
     num_iterations = args.num_iterations
     print0(f"Using user-provided number of iterations: {num_iterations:,}")
@@ -416,12 +493,17 @@ print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
+    is_resume_step = resuming and step == args.resume_from_step
+    if save_steps_set is not None:
+        should_save = (not is_resume_step) and (last_step or (step in save_steps_set))
+    else:
+        should_save = (not is_resume_step) and (last_step or (args.save_every > 0 and step % args.save_every == 0 and step > 0))
 
     # once in a while: evaluate the val bpb (all ranks participate)
-    if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
+    if (args.eval_every > 0 and (last_step or step % args.eval_every == 0)) or should_save:
         model.eval()
         val_loader = build_val_loader()
-        eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
+        eval_steps = max(1, args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size))
         with disable_fp8(model):
             val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
@@ -473,22 +555,34 @@ while True:
             print0(tokenizer.decode(sample[0]))
         model.train()
 
-    # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
-    if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
+    # save checkpoint according to schedule / save_every / end of run
+    if should_save:
+        if ddp_world_size > 1:
+            gathered_dl_states = [None] * ddp_world_size if master_process else None
+            dist.gather_object(last_consumed_dl_state, gathered_dl_states, dst=0)
+            checkpoint_dl_state = {"ranks": {str(r): s for r, s in enumerate(gathered_dl_states)}} if master_process else None
+        else:
+            checkpoint_dl_state = last_consumed_dl_state
+        should_save_optimizer = (save_optimizer_steps_set is None) or (step in save_optimizer_steps_set) or args.keep_latest_optimizer
+        model_state_to_save = _cast_state_dict(orig_model.state_dict(), save_dtype) if master_process else None
+        optimizer_state_to_save = optimizer.state_dict() if should_save_optimizer else None
         save_checkpoint(
             checkpoint_dir,
             step,
-            orig_model.state_dict(), # model parameters
-            optimizer.state_dict(), # optimizer state
+            model_state_to_save, # model parameters
+            optimizer_state_to_save, # optimizer state
             { # metadata saved as json
                 "step": step,
                 "val_bpb": val_bpb, # loss at last step
+                "data_seed": args.data_seed,
+                "model_seed": args.model_seed,
+                "world_size": ddp_world_size,
                 "model_config": model_config_kwargs,
                 "user_config": user_config, # inputs to the training script
                 "device_batch_size": args.device_batch_size,
                 "max_seq_len": args.max_seq_len,
                 "total_batch_size": total_batch_size,
-                "dataloader_state_dict": dataloader_state_dict,
+                "dataloader_state_dict": checkpoint_dl_state,
                 "loop_state": { # all loop state (other than step) so that we can resume training
                     "min_val_bpb": min_val_bpb,
                     "smooth_train_loss": smooth_train_loss,
@@ -497,6 +591,19 @@ while True:
             },
             rank=ddp_rank,
         )
+        if save_optimizer_steps_set is not None and args.keep_latest_optimizer:
+            if is_ddp_initialized():
+                dist.barrier()
+            optim_pattern = re.compile(rf"^optim_(\d+)_rank{ddp_rank:d}\.pt$")
+            for fname in os.listdir(checkpoint_dir):
+                match = optim_pattern.match(fname)
+                if match:
+                    prev_step = int(match.group(1))
+                    if prev_step < step and prev_step not in save_optimizer_steps_set:
+                        try:
+                            os.remove(os.path.join(checkpoint_dir, fname))
+                        except FileNotFoundError:
+                            pass
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
     if last_step:
@@ -515,7 +622,8 @@ while True:
             scaler.scale(loss).backward()
         else:
             loss.backward()
-        x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
+        last_consumed_dl_state = prefetched_dl_state
+        x, y, prefetched_dl_state = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
     # step the optimizer
     lrm = get_lr_multiplier(step)
     muon_momentum = get_muon_momentum(step)
@@ -563,7 +671,7 @@ while True:
         eta_str = f" | eta: {eta_seconds/60:.1f}m"
     else:
         eta_str = ""
-    epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
+    epoch = f"{last_consumed_dl_state['epoch']} pq: {last_consumed_dl_state['pq_idx']} rg: {last_consumed_dl_state['rg_idx']}"
     print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
     if step % 100 == 0:
         log_data = {
