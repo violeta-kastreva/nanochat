@@ -32,6 +32,7 @@ import torch.distributed as dist
 from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
+from nanochat.determinism import apply_determinism
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint
 from nanochat.loss_eval import evaluate_bpb
@@ -96,6 +97,7 @@ parser = argparse.ArgumentParser(description="Pretrain base model")
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+parser.add_argument("--determinism", type=str, default="none", choices=["none", "det2"], help="GPU determinism profile (none = default/fast, det2 = bitwise deterministic)")
 # FP8 training
 parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU)")
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
@@ -143,6 +145,7 @@ save_optimizer_steps_set = _parse_steps(args.save_optimizer_steps)
 if args.save_dtype not in _SAVE_DTYPE_MAP:
     raise ValueError(f"Unsupported --save-dtype: {args.save_dtype!r}")
 save_dtype = _SAVE_DTYPE_MAP[args.save_dtype]
+determinism_info = apply_determinism(args.determinism)
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
@@ -576,6 +579,7 @@ while True:
                 "val_bpb": val_bpb, # loss at last step
                 "data_seed": args.data_seed,
                 "model_seed": args.model_seed,
+                "determinism": determinism_info,
                 "world_size": ddp_world_size,
                 "model_config": model_config_kwargs,
                 "user_config": user_config, # inputs to the training script

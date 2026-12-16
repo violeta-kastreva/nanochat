@@ -895,3 +895,32 @@ def test_base_train_uninterrupted_vs_step0_midrun_and_two_resume_parity(tmp_path
         assert got_meta["loop_state"]["smooth_train_loss"] == pytest.approx(
             ref_meta["loop_state"]["smooth_train_loss"], rel=0.0, abs=1e-7
         )
+
+
+def test_determinism_profiles_none_and_det2(monkeypatch):
+    from nanochat.determinism import CACHE_KEY_TAG, CUBLAS_WORKSPACE_VALUE, apply_determinism
+
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    try:
+        info_none = apply_determinism("none")
+        assert info_none["profile"] == "none"
+
+        monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+        info_det2 = apply_determinism("det2")
+        assert info_det2["profile"] == "det2"
+        assert info_det2["deterministic_algorithms"] is True
+        assert info_det2["cublas_workspace_config"] == CUBLAS_WORKSPACE_VALUE
+        assert info_det2["dynamic_scale_rblock"] is False
+        assert info_det2["autotune_local_cache"] is False
+        assert info_det2["autotune_remote_cache"] is False
+        assert info_det2["cache_key_tag"] == CACHE_KEY_TAG
+        assert info_det2["persistent_rblock_alternative"] is False
+
+        monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8")
+        with pytest.raises(RuntimeError, match="CUBLAS_WORKSPACE_CONFIG"):
+            apply_determinism("det2")
+
+        with pytest.raises(ValueError, match="Unsupported determinism profile"):
+            apply_determinism("bogus")
+    finally:
+        torch.use_deterministic_algorithms(prev_det)
